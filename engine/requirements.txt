@@ -1,0 +1,14 @@
+mediapipe==1.2.3
+opencv-python==5.1.0.95
+numpy==2.5.5
+sounddevice==0.5.6
+librosa==1.0.1
+certifi==2026.11.20
+
+faster-whisper==1.1.0
+langgraph>=0.2.60
+groq>=0.15.0
+pydantic>=2.10.0
+python-dotenv>=1.0.1
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0

@@ -1,0 +1,274 @@
+import asyncio
+from contextlib import asynccontextmanager
+import json
+import threading
+import time
+from typing import Set
+
+import cv2
+import mediapipe as mp
+import numpy as np
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+
+from sensors.vision import VisionSensor
+from sensors.audio import AudioSensor
+from sensors.transcriber import LiveTranscriber
+from sensors.capture import MediaCaptureSource
+from core.calibrator import BaselineCalibrator
+from core.agent import SubtellAgent
+
+
+class SubtellEngine:
+    def __init__(self, initial_mode: str = "solo"):
+        self.mode = initial_mode
+        self.source_lock = threading.Lock()
+        self.capture = MediaCaptureSource(mode=initial_mode)
+
+        self.vision = VisionSensor(target_fps=10)
+        self.audio = AudioSensor(sample_rate=16000, chunk_duration=1.0)
+        self.transcriber = LiveTranscriber(model_size="tiny.en")
+        self.calibrator = BaselineCalibrator(warmup_samples=15)
+        self.agent = SubtellAgent(friction_threshold=62, cooldown_sec=30)
+
+        self.running = False
+        self.clients: Set[WebSocket] = set()
+        self.session_events = []
+
+        self.vision_thread = None
+        self.audio_thread = None
+
+        self.latest_vision = {"gaze": 0.0, "tension": 0.0, "freeze": 0.0}
+        self.latest_audio = {"is_speaking": False, "silence_gap_sec": 0.0, "pitch_hz": 0.0}
+        self.latest_transcript = ""
+        self.prev_tension = 0.0
+
+    def switch_mode(self, new_mode: str):
+        if new_mode not in ("solo", "call"):
+            raise ValueError("Mode must be 'solo' or 'call'")
+        if new_mode == self.mode:
+            return
+
+        with self.source_lock:
+            self.capture.release()
+            self.capture = MediaCaptureSource(mode=new_mode)
+            self.mode = new_mode
+            # Reset baseline memory because we are now observing a different person!
+            self.calibrator = BaselineCalibrator(warmup_samples=15)
+            self.latest_transcript = ""
+            self.prev_tension = 0.0
+            print(f"🔄 Switched capture mode to: {new_mode.upper()}")
+
+    def reset_session(self):
+        """Start a fresh call: forget recorded moments, the learned baseline and recent words."""
+        with self.source_lock:
+            self.session_events = []
+            self.calibrator = BaselineCalibrator(warmup_samples=15)
+            self.latest_transcript = ""
+            self.prev_tension = 0.0
+            if hasattr(self.transcriber, "recent_phrases"):
+                self.transcriber.recent_phrases.clear()
+            self.agent.reset()
+        print("🧹 Session reset — ready for a new call.")
+
+    def _vision_worker(self):
+        while self.running:
+            loop_start = time.time()
+            with self.source_lock:
+                frame = self.capture.read_video_frame()
+
+            if frame is None:
+                time.sleep(0.05)
+                continue
+
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            timestamp_ms = int((time.time() - self.vision.start_time) * 1000)
+            results = self.vision.face_landmarker.detect_for_video(mp_image, timestamp_ms)
+
+            if results.face_landmarks:
+                lm = results.face_landmarks[0]
+                gaze = self.vision._compute_gaze_away(lm)
+                tension = self.vision._compute_lip_tension(lm)
+                freeze = self.vision._compute_head_freeze(lm)
+
+                # Coffee/Cup Occlusion Guard
+                if abs(tension - self.prev_tension) > 0.65:
+                    tension = self.prev_tension
+                self.prev_tension = tension
+
+                self.latest_vision = {"gaze": gaze, "tension": tension, "freeze": freeze}
+
+            elapsed = time.time() - loop_start
+            if elapsed < self.vision.frame_interval:
+                time.sleep(self.vision.frame_interval - elapsed)
+
+    def _audio_worker(self):
+        audio_buffer = []
+        while self.running:
+            try:
+                with self.source_lock:
+                    capture_ref = self.capture
+
+                chunk = capture_ref.read_audio_chunk(
+                    num_samples=self.audio.chunk_samples,
+                    sample_rate=self.audio.sample_rate,
+                )
+                if not self.running:
+                    break
+
+                self.latest_audio = self.audio.analyze_chunk(chunk)
+
+                audio_buffer.append(chunk)
+                if len(audio_buffer) >= 2:
+                    combined = np.concatenate(audio_buffer)
+                    audio_buffer.clear()
+                    self.latest_transcript = self.transcriber.transcribe_chunk(combined)
+            except Exception as e:
+                if self.running:
+                    print(f"[Audio Worker Warning] {e}")
+                time.sleep(0.2)
+
+    async def broadcast(self, payload: dict):
+        dead = set()
+        msg = json.dumps(payload)
+        for ws in self.clients:
+            try:
+                await ws.send_text(msg)
+            except Exception:
+                dead.add(ws)
+        self.clients -= dead
+
+    async def fusion_loop(self):
+        while self.running:
+            await asyncio.sleep(0.5)
+
+            gaze = self.latest_vision["gaze"]
+            tension = self.latest_vision["tension"]
+            pitch = self.latest_audio["pitch_hz"]
+            pause = self.latest_audio["silence_gap_sec"]
+
+            self.calibrator.update(gaze, tension, pitch)
+            status = self.calibrator.get_spike_scores(gaze, tension, pitch, pause)
+
+            nudge_payload = None
+            if status["calibrated"]:
+                if pitch > 0 or pause < 3.5:
+                    transcript = self.latest_transcript
+                    # Run the (blocking) LLM call off the event loop so the WebSocket and
+                    # HTTP endpoints stay responsive while Groq is thinking.
+                    decision = await asyncio.to_thread(
+                        self.agent.evaluate,
+                        friction_score=status["friction_score"],
+                        spikes=status["spikes"],
+                        transcript=transcript,
+                        mode=self.mode,
+                    )
+                    if decision:
+                        event = {
+                            "timestamp": time.strftime("%H:%M:%S"),
+                            "mode": self.mode,
+                            "friction_score": status["friction_score"],
+                            "said": transcript[-160:],
+                            **decision,
+                        }
+                        self.session_events.append(event)
+                        nudge_payload = event
+                        print(f"\n🚨 LIVE NUDGE [{self.mode.upper()}]: {decision['nudge']} ({decision['reason']})\n")
+
+            await self.broadcast({
+                "type": "telemetry",
+                "mode": self.mode,
+                "calibrated": status["calibrated"],
+                "progress": status.get("progress", "ready"),
+                "friction_score": status["friction_score"],
+                "nudge": nudge_payload,
+            })
+
+    def start(self):
+        if self.running:
+            return
+        self.running = True
+        self.session_events = []
+        self.vision_thread = threading.Thread(target=self._vision_worker, daemon=True)
+        self.audio_thread = threading.Thread(target=self._audio_worker, daemon=True)
+        self.vision_thread.start()
+        self.audio_thread.start()
+        print(f"🚀 Subtell Engine LIVE in [{self.mode.upper()}] mode")
+
+    def stop(self):
+        self.running = False
+        if self.vision_thread and self.vision_thread.is_alive():
+            self.vision_thread.join(timeout=1.5)
+        with self.source_lock:
+            self.capture.release()
+        self.vision.face_landmarker.close()
+        print("🛑 Subtell Engine stopped.")
+
+
+engine = SubtellEngine(initial_mode="solo")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    engine.start()
+    fusion_task = asyncio.create_task(engine.fusion_loop())
+    yield
+    engine.stop()
+    fusion_task.cancel()
+
+
+app = FastAPI(title="Subtell Local Multimodal Engine", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.post("/mode/{new_mode}")
+def set_mode(new_mode: str):
+    try:
+        engine.switch_mode(new_mode)
+        return {"status": "ok", "mode": engine.mode}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/debrief")
+def debrief():
+    # Plain `def` -> FastAPI runs it in a worker thread, so the Groq call doesn't block telemetry.
+    return engine.agent.generate_debrief(list(engine.session_events))
+
+
+@app.post("/reset")
+def reset():
+    engine.reset_session()
+    return {"status": "ok", "mode": engine.mode}
+
+
+@app.get("/health")
+def health():
+    return {"status": "running", "mode": engine.mode, "events_recorded": len(engine.session_events)}
+
+
+@app.get("/summary")
+def get_summary():
+    return {"total_nudges": len(engine.session_events), "events": engine.session_events}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    engine.clients.add(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        engine.clients.discard(websocket)
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000)

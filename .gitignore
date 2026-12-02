@@ -1,0 +1,29 @@
+# --- Secrets: never commit real API keys ---
+engine/.env
+.env
+.env*
+**/.env
+**/.env.*
+# ...but do commit the safe template
+!.env.example
+!**/.env.example
+
+# --- Python ---
+engine/venv/
+engine/venv*/
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# --- Downloaded ML models (re-downloaded automatically on first run) ---
+engine/models/*.task
+
+# --- Node / Electron ---
+desktop/node_modules/
+node_modules/
+desktop/dist/
+
+# --- OS / editor noise ---
+.DS_Store
+*.log
