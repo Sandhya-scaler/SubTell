@@ -12,15 +12,21 @@ load_dotenv()
 
 MODEL = "llama-3.1-8b-instant"
 
-SPIKE_ACTIVE_AT = 0.45  # a cue counts towards a cluster from here
+NUDGE_TIMEOUT_SEC = 6.0   # a tip that arrives later than this is no longer useful
+RECHECK_AFTER_SEC = 5.0   # after the LLM says "no tip", don't ask again right away
 
-
-def count_active_signals(spikes: dict) -> int:
-    """How many independent cues are spiking. Lip tension and head freeze count as one,
-    because both happen whenever someone simply stops talking."""
-    cues = {k: v for k, v in spikes.items() if k not in ("tension", "freeze")}
-    cues["stillness"] = max(spikes.get("tension", 0), spikes.get("freeze", 0))
-    return sum(1 for v in cues.values() if v >= SPIKE_ACTIVE_AT)
+# How each cue from the calibrator is described to the LLM
+CUE_WORDS = {
+    "pause": "Paused in the middle of their turn",
+    "lip_press": "Lips pressed tight",
+    "gaze": "Looked away",
+    "brow_pinch": "Eyebrows pinched together",
+    "blink_burst": "Sudden burst of blinking",
+    "freeze": "Head suddenly very still",
+    "pitch": "Voice higher than usual",
+    "voice_drop": "Voice trailed off",
+    "uptalk": "Ended on a rising, unsure tone",
+}
 
 # Plain-English call ratings shown on the Post-Call Summary card.
 RATING_SMOOTH = "Smooth Call"
@@ -49,10 +55,12 @@ class DebriefDraft(BaseModel):
 
 class AgentState(TypedDict):
     friction_score: int
-    spikes: dict
+    cues: dict
+    independent_cues: int
     transcript: str
     mode: str
     last_alert_time: float
+    last_check_time: float
     cooldown_sec: int
     gate_passed: bool
     decision: Optional[dict]
@@ -80,6 +88,7 @@ class SubtellAgent:
         self.friction_threshold = friction_threshold
         self.cooldown_sec = cooldown_sec
         self.last_alert_time = 0.0
+        self.last_check_time = 0.0
         self.client = Groq(api_key=os.getenv("GROQ_API_KEY"))
         self.graph = self._build_graph()
 
@@ -87,14 +96,15 @@ class SubtellAgent:
 
     def _gate_node(self, state: AgentState) -> AgentState:
         now = time.time()
-        cooldown_ok = (now - state["last_alert_time"]) >= state["cooldown_sec"]
-
-        active_spikes = count_active_signals(state["spikes"])
+        cooldown_ok = (
+            now - state["last_alert_time"] >= state["cooldown_sec"]
+            and now - state["last_check_time"] >= RECHECK_AFTER_SEC
+        )
         has_context = len(state["transcript"].strip()) >= 8
 
         passed = (
             state["friction_score"] >= self.friction_threshold
-            and active_spikes >= 2
+            and state["independent_cues"] >= 2
             and cooldown_ok
             and has_context
         )
@@ -102,7 +112,9 @@ class SubtellAgent:
         return state
 
     def _reason_node(self, state: AgentState) -> AgentState:
-        spikes = state["spikes"]
+        signals = "\n".join(
+            f"- {CUE_WORDS.get(name, name)}: {strength}" for name, strength in state["cues"].items()
+        )
         prompt = f"""
 You are Subtell, a quiet real-time conversation coach. You help in any kind of conversation:
 job interviews, team meetings, pitches, presentations, catch-ups with friends or family,
@@ -111,14 +123,8 @@ support calls, and so on. Never assume it is a sales call or that money is invol
 Who is being observed: {_who_is_observed(state.get("mode", "call"))}
 
 A possible moment of hesitation or tension was just detected.
-Signals (0.0 = normal for this person, 1.0 = very unusual for them):
-- Longer pause than usual: {spikes.get('pause', 0)}
-- Change in voice pitch: {spikes.get('pitch', 0)}
-- Looking away: {spikes.get('gaze', 0)}
-- Lips pressed tight: {spikes.get('tension', 0)}
-- Head suddenly very still: {spikes.get('freeze', 0)}
-- Eyebrows pinched together: {spikes.get('brow_pinch', 0)}
-- Sudden burst of blinking: {spikes.get('blink_burst', 0)}
+Signals seen together within about a second (0.5 = clear, 1.0 = very strong for this person):
+{signals}
 
 What was said in the last few seconds: "{state['transcript']}"
 
@@ -140,6 +146,7 @@ Return ONLY valid JSON in this shape:
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.2,
                 max_tokens=150,
+                timeout=NUDGE_TIMEOUT_SEC,
                 response_format={"type": "json_object"},
             )
             raw_json = json.loads(response.choices[0].message.content)
@@ -163,18 +170,24 @@ Return ONLY valid JSON in this shape:
         workflow.add_edge("reason", END)
         return workflow.compile()
 
-    def evaluate(self, friction_score: int, spikes: dict, transcript: str, mode: str = "call") -> Optional[dict]:
+    def evaluate(
+        self, friction_score: int, cues: dict, independent_cues: int, transcript: str, mode: str = "call"
+    ) -> Optional[dict]:
         initial_state: AgentState = {
             "friction_score": friction_score,
-            "spikes": spikes,
+            "cues": cues,
+            "independent_cues": independent_cues,
             "transcript": transcript,
             "mode": mode,
             "last_alert_time": self.last_alert_time,
+            "last_check_time": self.last_check_time,
             "cooldown_sec": self.cooldown_sec,
             "gate_passed": False,
             "decision": None,
         }
         result = self.graph.invoke(initial_state)
+        if result.get("gate_passed"):
+            self.last_check_time = time.time()
         decision = result.get("decision")
 
         if decision and decision.get("should_alert"):
@@ -185,6 +198,7 @@ Return ONLY valid JSON in this shape:
     def reset(self):
         """Forget the nudge cooldown so a new call starts fresh."""
         self.last_alert_time = 0.0
+        self.last_check_time = 0.0
 
     # ------------------------------------------------------------------ post-call debrief
 
@@ -281,12 +295,12 @@ Return ONLY valid JSON in this shape:
 
 if __name__ == "__main__":
     agent = SubtellAgent(friction_threshold=60, cooldown_sec=5)
-    test_spikes = {"pause": 0.85, "pitch": 0.72, "gaze": 0.60, "tension": 0.40}
+    test_cues = {"pause": 0.85, "pitch": 0.72, "gaze": 0.60}
     test_transcript = "So would you be able to start on the new project by the first week of March?"
 
     print("🧠 Testing Subtell Agent Brain...")
     start = time.time()
-    nudge = agent.evaluate(friction_score=78, spikes=test_spikes, transcript=test_transcript)
+    nudge = agent.evaluate(friction_score=78, cues=test_cues, independent_cues=3, transcript=test_transcript)
     print(f"⚡ Decision in {int((time.time() - start) * 1000)}ms:", nudge)
 
     if nudge:

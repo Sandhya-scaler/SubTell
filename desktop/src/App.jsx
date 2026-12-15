@@ -77,9 +77,12 @@ export default function App() {
         setMode(data.mode || "solo");
         setCalibrated(Boolean(data.calibrated));
 
-        // Smooth the score so the label doesn't flicker between states every half-second.
+        // Updates arrive 5 times a second. Rise quickly so the label is timely, but never on a
+        // single update, and fall slowly so it doesn't flicker.
         const raw = Number(data.friction_score) || 0;
-        smoothedFriction.current = data.calibrated ? smoothedFriction.current * 0.6 + raw * 0.4 : 0;
+        const previous = smoothedFriction.current;
+        const weight = raw > previous ? 0.55 : 0.3;
+        smoothedFriction.current = data.calibrated ? previous + (raw - previous) * weight : 0;
         setFriction(Math.round(smoothedFriction.current));
 
         if (data.nudge) {

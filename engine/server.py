@@ -1,20 +1,19 @@
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import queue
 import threading
 import time
 from typing import Set
 from uuid import uuid4
 
-import cv2
-import mediapipe as mp
 import numpy as np
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
 from sensors.vision import VisionSensor
-from sensors.audio import AudioSensor, NO_SPEECH_YET_SEC
+from sensors.audio import AudioSensor, CHUNK_SEC, NO_SPEECH_YET_SEC
 from sensors.transcriber import LiveTranscriber
 from sensors.capture import MediaCaptureSource
 from core.calibrator import BaselineCalibrator, SPEECH_WINDOW_SEC
@@ -24,9 +23,8 @@ from core.storage import CloudStorage
 # Only the HUD's own page may read responses, so other websites can't read your call history.
 HUD_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
-# A cup in front of the mouth makes lip tension jump. Ignore the jump for about 1s,
-# then accept it, so a mouth that really changed is never ignored for good.
-MAX_OCCLUDED_FRAMES = 10
+FUSION_TICK_SEC = 0.2
+WHISPER_CHUNK_SEC = 2.0
 
 
 class SubtellEngine:
@@ -35,10 +33,9 @@ class SubtellEngine:
         self.source_lock = threading.Lock()
         self.capture = MediaCaptureSource(mode=initial_mode)
 
-        self.vision = VisionSensor(target_fps=10)
-        self.audio = AudioSensor(sample_rate=16000, chunk_duration=1.0)
+        self.vision = VisionSensor(target_fps=15)
+        self.audio = AudioSensor()
         self.transcriber = LiveTranscriber(model_size="tiny.en")
-        self.calibrator = BaselineCalibrator(warmup_samples=15)
         self.agent = SubtellAgent(friction_threshold=62, cooldown_sec=30)
         self.storage = CloudStorage()
 
@@ -49,34 +46,31 @@ class SubtellEngine:
 
         self.vision_thread = None
         self.audio_thread = None
+        self.transcript_thread = None
+        self.whisper_queue = queue.Queue(maxsize=2)
+        self._start_fresh()
 
-        self._clear_vision_state()
-        self._clear_audio_state()
-        self.latest_transcript = ""
-
-    def _clear_vision_state(self):
+    def _start_fresh(self):
+        """Forget everything learned or heard so far. Anything still running for the old
+        session notices that `self.calibrator` was replaced and drops its result."""
+        self.calibrator = BaselineCalibrator(warmup_samples=15)
         self.vision.reset()
         self.latest_vision = {}  # empty = no face in view
-        self.prev_tension = None
-        self.occluded_frames = 0
-
-    def _steady_tension(self, tension: float) -> float:
-        """Coffee/cup occlusion guard."""
-        prev = self.prev_tension
-        if prev is not None and abs(tension - prev) > 0.65 and self.occluded_frames < MAX_OCCLUDED_FRAMES:
-            self.occluded_frames += 1
-            return prev
-        self.occluded_frames = 0
-        self.prev_tension = tension
-        return tension
-
-    def _clear_audio_state(self):
         self.audio.reset()
         self.latest_audio = {
+            "timestamp": time.time(),
             "is_speaking": False,
+            "speech_start": None,
+            "speech_end": None,
             "silence_gap_sec": NO_SPEECH_YET_SEC,
             "pitch_hz": 0.0,
+            "volume": 0.0,
+            "phrase": None,
         }
+        self.whisper_buffer = []
+        self.transcriber.recent_phrases.clear()
+        self.latest_transcript = ""
+        self.pending_nudge = None
 
     def switch_mode(self, new_mode: str):
         if new_mode not in ("solo", "call"):
@@ -89,10 +83,7 @@ class SubtellEngine:
             self.capture = MediaCaptureSource(mode=new_mode)
             self.mode = new_mode
             # Reset baseline memory because we are now observing a different person!
-            self.calibrator = BaselineCalibrator(warmup_samples=15)
-            self._clear_vision_state()
-            self._clear_audio_state()
-            self.latest_transcript = ""
+            self._start_fresh()
             print(f"🔄 Switched capture mode to: {new_mode.upper()}")
 
     def reset_session(self):
@@ -100,67 +91,82 @@ class SubtellEngine:
         with self.source_lock:
             self.session_id = str(uuid4())
             self.session_events = []
-            self.calibrator = BaselineCalibrator(warmup_samples=15)
-            self._clear_vision_state()
-            self._clear_audio_state()
-            self.latest_transcript = ""
-            if hasattr(self.transcriber, "recent_phrases"):
-                self.transcriber.recent_phrases.clear()
+            self._start_fresh()
             self.agent.reset()
         print("🧹 Session reset — ready for a new call.")
 
     def _vision_worker(self):
         while self.running:
             loop_start = time.time()
-            with self.source_lock:
-                frame = self.capture.read_video_frame()
+            session = self.calibrator
+            try:
+                with self.source_lock:
+                    frame = self.capture.read_video_frame()
+                    frame_time = time.time()
 
-            if frame is None:
-                time.sleep(0.05)
-                continue
+                if frame is None:
+                    time.sleep(0.05)
+                    continue
 
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-            timestamp_ms = int((time.time() - self.vision.start_time) * 1000)
-            results = self.vision.face_landmarker.detect_for_video(mp_image, timestamp_ms)
-
-            if results.face_landmarks:
-                cues = self.vision.analyze(results.face_landmarks[0])
-                cues["tension"] = self._steady_tension(cues["tension"])
-                # gaze, tension, freeze, brow_pinch, blink_burst
-                self.latest_vision = cues
-            else:
-                self.latest_vision = {}  # don't keep scoring the last expression we saw
+                reading = self.vision.read_frame(frame, frame_time)
+                if session is self.calibrator:
+                    self.latest_vision = reading
+            except Exception as e:
+                if self.running:
+                    print(f"[Vision Worker Warning] {e}")
+                time.sleep(0.2)
 
             elapsed = time.time() - loop_start
             if elapsed < self.vision.frame_interval:
                 time.sleep(self.vision.frame_interval - elapsed)
 
     def _audio_worker(self):
-        audio_buffer = []
+        """Reads 50ms chunks. Nothing slow may run here, or the pause timing would lag."""
+        chunks_per_whisper = round(WHISPER_CHUNK_SEC / CHUNK_SEC)
         while self.running:
             try:
                 with self.source_lock:
                     capture_ref = self.capture
+                session = self.calibrator
 
-                chunk = capture_ref.read_audio_chunk(
-                    num_samples=self.audio.chunk_samples,
-                    sample_rate=self.audio.sample_rate,
-                )
-                if not self.running:
-                    break
+                item = capture_ref.read_audio_chunk()
+                if item is None:  # the source was just switched
+                    time.sleep(0.02)
+                    continue
+                chunk, chunk_time = item
+                voice = self.audio.analyze_chunk(chunk, chunk_time)
+                if session is not self.calibrator:
+                    continue
+                self.latest_audio = voice
 
-                self.latest_audio = self.audio.analyze_chunk(chunk)
-
-                audio_buffer.append(chunk)
-                if len(audio_buffer) >= 2:
-                    combined = np.concatenate(audio_buffer)
-                    audio_buffer.clear()
-                    self.latest_transcript = self.transcriber.transcribe_chunk(combined)
+                buffer = self.whisper_buffer
+                buffer.append(chunk)
+                if len(buffer) >= chunks_per_whisper:
+                    self.whisper_buffer = []
+                    if self.whisper_queue.full():
+                        self.whisper_queue.get_nowait()  # Whisper is behind: skip the oldest
+                    self.whisper_queue.put_nowait((session, np.concatenate(buffer)))
             except Exception as e:
                 if self.running:
                     print(f"[Audio Worker Warning] {e}")
                 time.sleep(0.2)
+
+    def _transcript_worker(self):
+        while self.running:
+            try:
+                session, audio = self.whisper_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            if session is not self.calibrator:
+                continue
+            try:
+                text = self.transcriber.transcribe_chunk(audio)
+                if session is self.calibrator:
+                    self.latest_transcript = text
+                else:  # the call was reset while Whisper was busy
+                    self.transcriber.recent_phrases.clear()
+            except Exception as e:
+                print(f"[Transcript Worker Warning] {e}")
 
     async def broadcast(self, payload: dict):
         dead = set()
@@ -172,49 +178,61 @@ class SubtellEngine:
                 dead.add(ws)
         self.clients -= dead
 
+    async def _consider_nudge(self, session, status: dict):
+        """Ask the agent about this moment. Runs on the side, so telemetry never waits for Groq."""
+        transcript, mode = self.latest_transcript, self.mode
+        try:
+            decision = await asyncio.to_thread(
+                self.agent.evaluate,
+                friction_score=status["friction_score"],
+                cues=status["cues"],
+                independent_cues=status["independent_cues"],
+                transcript=transcript,
+                mode=mode,
+            )
+        except Exception as e:
+            print(f"[Agent Warning] {e}")
+            return
+        if not decision or session is not self.calibrator:
+            return
+        event = {
+            "timestamp": time.strftime("%H:%M:%S"),
+            "mode": mode,
+            "friction_score": status["friction_score"],
+            "said": transcript[-160:],
+            **decision,
+        }
+        self.session_events.append(event)
+        self.pending_nudge = event
+        print(f"\n🚨 LIVE NUDGE [{mode.upper()}]: {decision['nudge']} ({decision['reason']})\n")
+
     async def fusion_loop(self):
+        nudge_task = None
         while self.running:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(FUSION_TICK_SEC)
+            session, voice = self.calibrator, self.latest_audio
+            try:
+                status = session.process(time.time(), self.latest_vision, voice)
+            except Exception as e:  # one bad reading must not stop the HUD for good
+                print(f"[Fusion Warning] {e}")
+                continue
 
-            face = self.latest_vision
-            pitch = self.latest_audio["pitch_hz"]
-            pause = self.latest_audio["silence_gap_sec"]
+            if (
+                status["friction_score"] >= self.agent.friction_threshold
+                and status["independent_cues"] >= 2
+                and voice["silence_gap_sec"] <= SPEECH_WINDOW_SEC  # never while just listening
+                and (nudge_task is None or nudge_task.done())
+            ):
+                nudge_task = asyncio.create_task(self._consider_nudge(session, status))
 
-            self.calibrator.update(face, pitch)
-            status = self.calibrator.get_spike_scores(face, pitch, pause)
-
-            nudge_payload = None
-            if status["calibrated"]:
-                if pause <= SPEECH_WINDOW_SEC:  # never nudge while the person is just listening
-                    transcript = self.latest_transcript
-                    # Run the (blocking) LLM call off the event loop so the WebSocket and
-                    # HTTP endpoints stay responsive while Groq is thinking.
-                    decision = await asyncio.to_thread(
-                        self.agent.evaluate,
-                        friction_score=status["friction_score"],
-                        spikes=status["spikes"],
-                        transcript=transcript,
-                        mode=self.mode,
-                    )
-                    if decision:
-                        event = {
-                            "timestamp": time.strftime("%H:%M:%S"),
-                            "mode": self.mode,
-                            "friction_score": status["friction_score"],
-                            "said": transcript[-160:],
-                            **decision,
-                        }
-                        self.session_events.append(event)
-                        nudge_payload = event
-                        print(f"\n🚨 LIVE NUDGE [{self.mode.upper()}]: {decision['nudge']} ({decision['reason']})\n")
-
+            nudge, self.pending_nudge = self.pending_nudge, None
             await self.broadcast({
                 "type": "telemetry",
                 "mode": self.mode,
                 "calibrated": status["calibrated"],
                 "progress": status.get("progress", "ready"),
                 "friction_score": status["friction_score"],
-                "nudge": nudge_payload,
+                "nudge": nudge,
             })
 
     def start(self):
@@ -224,8 +242,10 @@ class SubtellEngine:
         self.session_events = []
         self.vision_thread = threading.Thread(target=self._vision_worker, daemon=True)
         self.audio_thread = threading.Thread(target=self._audio_worker, daemon=True)
+        self.transcript_thread = threading.Thread(target=self._transcript_worker, daemon=True)
         self.vision_thread.start()
         self.audio_thread.start()
+        self.transcript_thread.start()
         print(f"🚀 Subtell Engine LIVE in [{self.mode.upper()}] mode")
 
     def stop(self):
@@ -234,6 +254,8 @@ class SubtellEngine:
             self.vision_thread.join(timeout=1.5)
         with self.source_lock:
             self.capture.release()
+        if self.audio_thread and self.audio_thread.is_alive():
+            self.audio_thread.join(timeout=1.0)
         self.vision.face_landmarker.close()
         print("🛑 Subtell Engine stopped.")
 

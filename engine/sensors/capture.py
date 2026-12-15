@@ -1,3 +1,7 @@
+import queue
+import threading
+import time
+
 import cv2
 import mss
 import numpy as np
@@ -9,6 +13,67 @@ LOOPBACK_DEVICE_NAMES = (
     "CABLE Output",  # Windows, VB-Audio Virtual Cable
     "Stereo Mix",    # Windows, built in on some sound cards
 )
+
+
+class MicrophoneStream:
+    """
+    One input stream that stays open and delivers a (samples, end time) pair every 50ms.
+    Nothing is lost between chunks, unlike opening a new recording each time.
+    """
+
+    def __init__(self, device, sample_rate: int = 16000, chunk_samples: int = 800):
+        self.device = device
+        self.sample_rate = sample_rate
+        self.chunk_samples = chunk_samples
+        self.chunks = queue.Queue(maxsize=200)  # 10s, in case the reader is briefly busy
+        self.stream = None
+        self.closed = False
+        self._lock = threading.Lock()
+
+    def _on_audio(self, indata, frames, time_info, status):
+        item = (indata[:, 0].copy(), time.time())
+        try:
+            self.chunks.put_nowait(item)
+        except queue.Full:
+            pass  # the reader is stuck: drop audio rather than grow without limit
+
+    def _open(self):
+        with self._lock:
+            if self.closed or self.stream is not None:
+                return
+            stream = sd.InputStream(
+                samplerate=self.sample_rate,
+                blocksize=self.chunk_samples,
+                channels=1,
+                dtype="float32",
+                device=self.device,
+                callback=self._on_audio,
+            )
+            stream.start()
+            self.stream = stream
+
+    def _stop(self):
+        with self._lock:
+            stream, self.stream = self.stream, None
+        if stream is not None:
+            stream.close()
+
+    def read(self, timeout: float = 2.0):
+        """Next (samples, end time), or None once closed."""
+        self._open()
+        deadline = time.monotonic() + timeout
+        while not self.closed:
+            try:
+                return self.chunks.get(timeout=0.1)
+            except queue.Empty:
+                if time.monotonic() > deadline:
+                    self._stop()  # reopened by the next read
+                    raise RuntimeError("No sound data from the audio device, reconnecting")
+        return None
+
+    def close(self):
+        self.closed = True
+        self._stop()
 
 
 class MediaCaptureSource:
@@ -32,6 +97,7 @@ class MediaCaptureSource:
             self.audio_device_index = self._find_loopback_device()
         else:
             raise ValueError("Mode must be 'solo' or 'call'")
+        self.microphone = MicrophoneStream(device=self.audio_device_index)
 
     def _find_loopback_device(self):
         """Finds the input that carries call audio on macOS or Windows (None = default mic)."""
@@ -67,19 +133,12 @@ class MediaCaptureSource:
         # Convert BGRA (screen format) -> BGR (OpenCV/MediaPipe format)
         return cv2.cvtColor(screenshot, cv2.COLOR_BGRA2BGR)
 
-    def read_audio_chunk(self, num_samples: int, sample_rate: int = 16000) -> np.ndarray:
-        """Records 1 chunk from either mic ('solo') or Zoom/Meet output ('call')."""
-        recording = sd.rec(
-            num_samples,
-            samplerate=sample_rate,
-            channels=1,
-            dtype="float32",
-            device=self.audio_device_index,
-        )
-        sd.wait()
-        return recording.flatten()
+    def read_audio_chunk(self):
+        """Next 50ms from the mic ('solo') or call audio ('call') as (samples, end time)."""
+        return self.microphone.read()
 
     def release(self):
+        self.microphone.close()
         if self.cap:
             self.cap.release()
         if self.sct:
