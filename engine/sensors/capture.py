@@ -3,12 +3,20 @@ import mss
 import numpy as np
 import sounddevice as sd
 
+# Virtual "loopback" inputs that carry what you hear on a call, best match first.
+LOOPBACK_DEVICE_NAMES = (
+    "BlackHole",     # macOS
+    "CABLE Output",  # Windows, VB-Audio Virtual Cable
+    "Stereo Mix",    # Windows, built in on some sound cards
+)
+
 
 class MediaCaptureSource:
     """
     Abstraction layer that lets Subtell switch cleanly between:
     - 'solo': Local webcam + microphone (for solo testing)
-    - 'call': Screen capture (Zoom/Meet window) + BlackHole virtual audio
+    - 'call': Screen capture (Zoom/Meet window) + loopback audio
+              (BlackHole on macOS, VB-CABLE or Stereo Mix on Windows)
     """
 
     def __init__(self, mode: str = "solo"):
@@ -21,18 +29,22 @@ class MediaCaptureSource:
             self.cap = cv2.VideoCapture(0)
         elif self.mode == "call":
             self.sct = mss.mss()
-            self.audio_device_index = self._find_blackhole_device()
+            self.audio_device_index = self._find_loopback_device()
         else:
             raise ValueError("Mode must be 'solo' or 'call'")
 
-    def _find_blackhole_device(self):
-        """Automatically finds BlackHole 2ch audio input index on macOS."""
-        devices = sd.query_devices()
-        for idx, dev in enumerate(devices):
-            if "BlackHole" in dev["name"] and dev["max_input_channels"] > 0:
-                print(f"🎧 Found macOS virtual audio device: {dev['name']} (index {idx})")
-                return idx
-        print("⚠️ BlackHole not found—falling back to default Mac microphone.")
+    def _find_loopback_device(self):
+        """Finds the input that carries call audio on macOS or Windows (None = default mic)."""
+        devices = list(sd.query_devices())
+        for wanted in LOOPBACK_DEVICE_NAMES:
+            for idx, dev in enumerate(devices):
+                if wanted.lower() in dev["name"].lower() and dev["max_input_channels"] > 0:
+                    print(f"🎧 Found call audio device: {dev['name']} (index {idx})")
+                    return idx
+        print(
+            "⚠️ No call audio device found (BlackHole on macOS, VB-CABLE or Stereo Mix on Windows). "
+            "Falling back to the default microphone."
+        )
         return None
 
     def read_video_frame(self):

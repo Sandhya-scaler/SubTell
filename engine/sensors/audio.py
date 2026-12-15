@@ -3,13 +3,21 @@ import librosa
 import numpy as np
 import sounddevice as sd
 
+# Reported as the silence gap until someone has actually spoken, so the quiet
+# seconds after launch are never mistaken for a pause in the middle of a sentence.
+NO_SPEECH_YET_SEC = 999.0
+
 
 class AudioSensor:
     def __init__(self, sample_rate: int = 16000, chunk_duration: float = 1.0):
         self.sample_rate = sample_rate
         self.chunk_samples = int(sample_rate * chunk_duration)
         self.silence_threshold = 0.012
-        self.last_speech_time = time.time()
+        self.last_speech_time = None  # None = nobody has spoken yet
+
+    def reset(self):
+        """Forget earlier speech (new call, or a different person being observed)."""
+        self.last_speech_time = None
 
     def analyze_chunk(self, audio_data: np.ndarray) -> dict:
         rms_energy = float(np.sqrt(np.mean(audio_data ** 2)))
@@ -28,7 +36,8 @@ class AudioSensor:
             valid_f0 = f0[(f0 > 75) & (f0 < 350)]
             pitch_hz = float(np.median(valid_f0)) if len(valid_f0) > 0 else 0.0
         else:
-            silence_gap = round(time.time() - self.last_speech_time, 2)
+            last = self.last_speech_time
+            silence_gap = NO_SPEECH_YET_SEC if last is None else round(time.time() - last, 2)
             pitch_hz = 0.0
 
         return {

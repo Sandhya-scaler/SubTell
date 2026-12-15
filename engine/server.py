@@ -4,20 +4,25 @@ import json
 import threading
 import time
 from typing import Set
+from uuid import uuid4
 
 import cv2
 import mediapipe as mp
 import numpy as np
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
 from sensors.vision import VisionSensor
-from sensors.audio import AudioSensor
+from sensors.audio import AudioSensor, NO_SPEECH_YET_SEC
 from sensors.transcriber import LiveTranscriber
 from sensors.capture import MediaCaptureSource
-from core.calibrator import BaselineCalibrator
+from core.calibrator import BaselineCalibrator, SPEECH_WINDOW_SEC
 from core.agent import SubtellAgent
+from core.storage import CloudStorage
+
+# Only the HUD's own page may read responses, so other websites can't read your call history.
+HUD_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
 class SubtellEngine:
@@ -31,18 +36,28 @@ class SubtellEngine:
         self.transcriber = LiveTranscriber(model_size="tiny.en")
         self.calibrator = BaselineCalibrator(warmup_samples=15)
         self.agent = SubtellAgent(friction_threshold=62, cooldown_sec=30)
+        self.storage = CloudStorage()
 
         self.running = False
         self.clients: Set[WebSocket] = set()
+        self.session_id = str(uuid4())
         self.session_events = []
 
         self.vision_thread = None
         self.audio_thread = None
 
         self.latest_vision = {"gaze": 0.0, "tension": 0.0, "freeze": 0.0}
-        self.latest_audio = {"is_speaking": False, "silence_gap_sec": 0.0, "pitch_hz": 0.0}
+        self._clear_audio_state()
         self.latest_transcript = ""
         self.prev_tension = 0.0
+
+    def _clear_audio_state(self):
+        self.audio.reset()
+        self.latest_audio = {
+            "is_speaking": False,
+            "silence_gap_sec": NO_SPEECH_YET_SEC,
+            "pitch_hz": 0.0,
+        }
 
     def switch_mode(self, new_mode: str):
         if new_mode not in ("solo", "call"):
@@ -56,6 +71,7 @@ class SubtellEngine:
             self.mode = new_mode
             # Reset baseline memory because we are now observing a different person!
             self.calibrator = BaselineCalibrator(warmup_samples=15)
+            self._clear_audio_state()
             self.latest_transcript = ""
             self.prev_tension = 0.0
             print(f"🔄 Switched capture mode to: {new_mode.upper()}")
@@ -63,8 +79,10 @@ class SubtellEngine:
     def reset_session(self):
         """Start a fresh call: forget recorded moments, the learned baseline and recent words."""
         with self.source_lock:
+            self.session_id = str(uuid4())
             self.session_events = []
             self.calibrator = BaselineCalibrator(warmup_samples=15)
+            self._clear_audio_state()
             self.latest_transcript = ""
             self.prev_tension = 0.0
             if hasattr(self.transcriber, "recent_phrases"):
@@ -154,7 +172,7 @@ class SubtellEngine:
 
             nudge_payload = None
             if status["calibrated"]:
-                if pitch > 0 or pause < 3.5:
+                if pause <= SPEECH_WINDOW_SEC:  # never nudge while the person is just listening
                     transcript = self.latest_transcript
                     # Run the (blocking) LLM call off the event loop so the WebSocket and
                     # HTTP endpoints stay responsive while Groq is thinking.
@@ -222,7 +240,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Subtell Local Multimodal Engine", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=HUD_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -238,9 +256,18 @@ def set_mode(new_mode: str):
 
 
 @app.post("/debrief")
-def debrief():
+def debrief(background: BackgroundTasks):
     # Plain `def` -> FastAPI runs it in a worker thread, so the Groq call doesn't block telemetry.
-    return engine.agent.generate_debrief(list(engine.session_events))
+    session_id, mode = engine.session_id, engine.mode
+    result = engine.agent.generate_debrief(list(engine.session_events))
+    # Saved after the response is sent, so a slow or missing cloud never delays the summary.
+    background.add_task(engine.storage.save_debrief, session_id, mode, result)
+    return result
+
+
+@app.get("/history")
+def history(limit: int = Query(20, ge=1, le=100)):
+    return engine.storage.get_history(limit)
 
 
 @app.post("/reset")

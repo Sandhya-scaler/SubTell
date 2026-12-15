@@ -2,9 +2,9 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const ENGINE_URL = "http://127.0.0.1:8000";
 
-// Friction thresholds for the plain-English live status (62 matches the agent's nudge threshold).
-const MODERATE_AT = 35;
-const HIGH_AT = 62;
+// Friction thresholds for the plain-English live status.
+const MODERATE_AT = 58;
+const HIGH_AT = 75;
 
 const COLORS = {
   offline: "#64748b",
