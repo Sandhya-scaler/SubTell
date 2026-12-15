@@ -24,6 +24,10 @@ from core.storage import CloudStorage
 # Only the HUD's own page may read responses, so other websites can't read your call history.
 HUD_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
+# A cup in front of the mouth makes lip tension jump. Ignore the jump for about 1s,
+# then accept it, so a mouth that really changed is never ignored for good.
+MAX_OCCLUDED_FRAMES = 10
+
 
 class SubtellEngine:
     def __init__(self, initial_mode: str = "solo"):
@@ -46,10 +50,25 @@ class SubtellEngine:
         self.vision_thread = None
         self.audio_thread = None
 
-        self.latest_vision = {"gaze": 0.0, "tension": 0.0, "freeze": 0.0}
+        self._clear_vision_state()
         self._clear_audio_state()
         self.latest_transcript = ""
-        self.prev_tension = 0.0
+
+    def _clear_vision_state(self):
+        self.vision.reset()
+        self.latest_vision = {}  # empty = no face in view
+        self.prev_tension = None
+        self.occluded_frames = 0
+
+    def _steady_tension(self, tension: float) -> float:
+        """Coffee/cup occlusion guard."""
+        prev = self.prev_tension
+        if prev is not None and abs(tension - prev) > 0.65 and self.occluded_frames < MAX_OCCLUDED_FRAMES:
+            self.occluded_frames += 1
+            return prev
+        self.occluded_frames = 0
+        self.prev_tension = tension
+        return tension
 
     def _clear_audio_state(self):
         self.audio.reset()
@@ -71,9 +90,9 @@ class SubtellEngine:
             self.mode = new_mode
             # Reset baseline memory because we are now observing a different person!
             self.calibrator = BaselineCalibrator(warmup_samples=15)
+            self._clear_vision_state()
             self._clear_audio_state()
             self.latest_transcript = ""
-            self.prev_tension = 0.0
             print(f"🔄 Switched capture mode to: {new_mode.upper()}")
 
     def reset_session(self):
@@ -82,9 +101,9 @@ class SubtellEngine:
             self.session_id = str(uuid4())
             self.session_events = []
             self.calibrator = BaselineCalibrator(warmup_samples=15)
+            self._clear_vision_state()
             self._clear_audio_state()
             self.latest_transcript = ""
-            self.prev_tension = 0.0
             if hasattr(self.transcriber, "recent_phrases"):
                 self.transcriber.recent_phrases.clear()
             self.agent.reset()
@@ -106,17 +125,12 @@ class SubtellEngine:
             results = self.vision.face_landmarker.detect_for_video(mp_image, timestamp_ms)
 
             if results.face_landmarks:
-                lm = results.face_landmarks[0]
-                gaze = self.vision._compute_gaze_away(lm)
-                tension = self.vision._compute_lip_tension(lm)
-                freeze = self.vision._compute_head_freeze(lm)
-
-                # Coffee/Cup Occlusion Guard
-                if abs(tension - self.prev_tension) > 0.65:
-                    tension = self.prev_tension
-                self.prev_tension = tension
-
-                self.latest_vision = {"gaze": gaze, "tension": tension, "freeze": freeze}
+                cues = self.vision.analyze(results.face_landmarks[0])
+                cues["tension"] = self._steady_tension(cues["tension"])
+                # gaze, tension, freeze, brow_pinch, blink_burst
+                self.latest_vision = cues
+            else:
+                self.latest_vision = {}  # don't keep scoring the last expression we saw
 
             elapsed = time.time() - loop_start
             if elapsed < self.vision.frame_interval:
@@ -162,13 +176,12 @@ class SubtellEngine:
         while self.running:
             await asyncio.sleep(0.5)
 
-            gaze = self.latest_vision["gaze"]
-            tension = self.latest_vision["tension"]
+            face = self.latest_vision
             pitch = self.latest_audio["pitch_hz"]
             pause = self.latest_audio["silence_gap_sec"]
 
-            self.calibrator.update(gaze, tension, pitch)
-            status = self.calibrator.get_spike_scores(gaze, tension, pitch, pause)
+            self.calibrator.update(face, pitch)
+            status = self.calibrator.get_spike_scores(face, pitch, pause)
 
             nudge_payload = None
             if status["calibrated"]:

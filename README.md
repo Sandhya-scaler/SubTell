@@ -25,8 +25,8 @@ flowchart LR
             A["Mic or call audio"]
         end
         subgraph perception["On-device perception"]
-            F["MediaPipe<br/>gaze, lip tension"]
-            P["librosa<br/>pitch, pauses"]
+            F["MediaPipe<br/>gaze, lips, brow,<br/>blinks, head freeze"]
+            P["Silero VAD + librosa<br/>pitch, pauses"]
             W["Whisper tiny.en<br/>speech to text"]
         end
         C["Calibrator<br/>personal baseline and<br/>friction score"]
@@ -46,16 +46,48 @@ flowchart LR
 
 **How a tip happens**
 
-1. Every half second, the engine combines pause, pitch, gaze and lip-tension changes into one friction score.
-2. A local gate decides whether the moment is worth a closer look. It needs a high score, at least two signals at once, recent speech, and 30 seconds since the last tip.
+1. Every half second, the engine combines voice and facial cues into one friction score.
+2. A local gate decides whether the moment is worth a closer look. It needs a high score, at least two independent signals at once, recent speech, and 30 seconds since the last tip.
 3. Only then does the LLM read the last few seconds of text and decide whether to show a tip.
+
+### Micro-expression pipeline
+
+MediaPipe finds 478 points on the face up to 10 times a second. Five small geometric measurements turn them into cues, with no emotion-recognition model involved:
+
+| Cue | What it looks for | How it is measured |
+|---|---|---|
+| Gaze away | Looking off to the side | Iris position between the corners of the eye |
+| Lip tension | Lips pressed shut | Mouth opening divided by mouth width |
+| Micro-freeze | Head suddenly very still | Nose movement between frames, averaged over about 1 s |
+| Brow pinch | Inner eyebrows drawn together | Gap between the inner brows (points 107 and 336) divided by the distance between the outer eye corners (33 and 263) |
+| Blink burst | Several quick blinks | Eye Aspect Ratio compared with the person's own open eyes. Three or more blinks in 3 s counts as a burst. |
+
+Each cue then goes through the same steps:
+
+```mermaid
+flowchart LR
+    L["Face points"] --> M["5 cues<br/>0 to 1"]
+    M --> Z["Compare with this<br/>person's last minute"]
+    Z --> N["Ignore changes within<br/>normal variation"]
+    N --> K["Add to pause and pitch"]
+    K --> T{"Two or more<br/>independent cues?"}
+    T -->|"yes, and a high score"| R["Ask the LLM"]
+    T -->|no| Q["Stay quiet"]
+```
+
+Pause (35 points) and voice pitch (30) weigh the most, followed by gaze (20), brow pinch (15), lip tension (15), micro-freeze (10) and blink burst (10). The total is capped at 100. No single cue can reach *Slight Hesitation* (58) by itself.
+
+Facial cues only count during speech or in the 3 seconds after it. SubTell does not know who asked a question, so a blink burst "after a question" means a burst right after someone was speaking. At 10 frames a second, some very fast blinks are missed.
 
 ### Design choices worth a look
 
 | Problem | Approach | Code |
 |---|---|---|
 | Quiet listening looks like hesitation | Only a 0.7–3.5 s gap right after speech counts as a pause, and the score fades during silence | [calibrator.py](engine/core/calibrator.py) |
+| Typing or a closing door sounds like someone talking, then stopping | A small local voice detector (Silero VAD) decides what counts as speech, not volume | [audio.py](engine/sensors/audio.py) |
 | Sitting still makes a blink look extreme | Minimum spread for each signal before comparing to the baseline | [calibrator.py](engine/core/calibrator.py) |
+| Finishing a sentence closes the mouth and stills the head | Lip tension and head freeze count as one signal, not two | [calibrator.py](engine/core/calibrator.py), [agent.py](engine/core/agent.py) |
+| Open eyes measure differently from person to person | Blinks are judged against each person's own open eyes, not a fixed cut-off | [vision.py](engine/sensors/vision.py) |
 | LLM calls are slow and cost money | Cheap local gate first, LLM only for likely moments | [agent.py](engine/core/agent.py) |
 | Cloud services fail | Summaries fall back to local text, and storage errors never reach the user | [storage.py](engine/core/storage.py) |
 | An overlay must not get in the way | A panel that stays above full-screen apps, takes clicks without stealing focus, and resizes to fit | [main.js](desktop/main.js) |
@@ -133,5 +165,5 @@ The engine listens on `127.0.0.1:8000`, so only your own computer can reach it.
 
 ## Tech stack
 
-**Engine:** Python, FastAPI, MediaPipe, OpenCV, librosa, faster-whisper, LangGraph, Groq, Supabase (optional)<br/>
+**Engine:** Python, FastAPI, MediaPipe, OpenCV, librosa, faster-whisper (with Silero VAD), LangGraph, Groq, Supabase (optional)<br/>
 **Desktop:** Electron, React, Vite

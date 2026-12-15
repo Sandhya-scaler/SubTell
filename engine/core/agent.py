@@ -12,6 +12,16 @@ load_dotenv()
 
 MODEL = "llama-3.1-8b-instant"
 
+SPIKE_ACTIVE_AT = 0.45  # a cue counts towards a cluster from here
+
+
+def count_active_signals(spikes: dict) -> int:
+    """How many independent cues are spiking. Lip tension and head freeze count as one,
+    because both happen whenever someone simply stops talking."""
+    cues = {k: v for k, v in spikes.items() if k not in ("tension", "freeze")}
+    cues["stillness"] = max(spikes.get("tension", 0), spikes.get("freeze", 0))
+    return sum(1 for v in cues.values() if v >= SPIKE_ACTIVE_AT)
+
 # Plain-English call ratings shown on the Post-Call Summary card.
 RATING_SMOOTH = "Smooth Call"
 RATING_FEW = "A Few Doubtful Moments"
@@ -79,8 +89,7 @@ class SubtellAgent:
         now = time.time()
         cooldown_ok = (now - state["last_alert_time"]) >= state["cooldown_sec"]
 
-        # Count how many separate signals spiked above 0.45
-        active_spikes = sum(1 for v in state["spikes"].values() if v >= 0.45)
+        active_spikes = count_active_signals(state["spikes"])
         has_context = len(state["transcript"].strip()) >= 8
 
         passed = (
@@ -107,6 +116,9 @@ Signals (0.0 = normal for this person, 1.0 = very unusual for them):
 - Change in voice pitch: {spikes.get('pitch', 0)}
 - Looking away: {spikes.get('gaze', 0)}
 - Lips pressed tight: {spikes.get('tension', 0)}
+- Head suddenly very still: {spikes.get('freeze', 0)}
+- Eyebrows pinched together: {spikes.get('brow_pinch', 0)}
+- Sudden burst of blinking: {spikes.get('blink_burst', 0)}
 
 What was said in the last few seconds: "{state['transcript']}"
 

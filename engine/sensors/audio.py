@@ -2,10 +2,14 @@ import time
 import librosa
 import numpy as np
 import sounddevice as sd
+from faster_whisper.vad import VadOptions, get_speech_timestamps
 
 # Reported as the silence gap until someone has actually spoken, so the quiet
 # seconds after launch are never mistaken for a pause in the middle of a sentence.
 NO_SPEECH_YET_SEC = 999.0
+
+# Any voice in the chunk counts, as long as it lasts at least 0.1s
+VAD_OPTIONS = VadOptions(min_speech_duration_ms=100, min_silence_duration_ms=100, speech_pad_ms=0)
 
 
 class AudioSensor:
@@ -19,9 +23,16 @@ class AudioSensor:
         """Forget earlier speech (new call, or a different person being observed)."""
         self.last_speech_time = None
 
+    def _has_voice(self, audio_data: np.ndarray) -> bool:
+        """Typing, a door or a fan can be loud too. If they counted as speech, the quiet after
+        them would look like someone stopping mid-sentence."""
+        samples = audio_data.astype(np.float32)
+        return bool(get_speech_timestamps(samples, VAD_OPTIONS, sampling_rate=self.sample_rate))
+
     def analyze_chunk(self, audio_data: np.ndarray) -> dict:
         rms_energy = float(np.sqrt(np.mean(audio_data ** 2)))
-        is_speaking = rms_energy > self.silence_threshold
+        # The volume check is nearly free, so the voice detector only runs on audible chunks
+        is_speaking = rms_energy > self.silence_threshold and self._has_voice(audio_data)
 
         if is_speaking:
             self.last_speech_time = time.time()
